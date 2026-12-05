@@ -1,0 +1,61 @@
+name: Claude PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+
+      - uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          allowed_bots: cursor
+          restrict_untrusted_prs: "false"
+          prompt: |
+            REPO: ${{ github.repository }}
+            PR NUMBER: ${{ github.event.pull_request.number }}
+
+            Review this pull request. The PR branch is already checked out.
+
+            1. Read the PR with `gh pr view --json title,body` and extract the acceptance criteria from the PR body.
+            2. Read the diff with `gh pr diff`.
+            3. Check the change against those acceptance criteria.
+            4. No-bloat test: the change must be the simplest path to the scoped solution. Anything beyond that scope is a finding.
+
+            Blocking findings: unmet acceptance criteria, scope violations or bloat, and bugs that prevent the scoped solution.
+            Non-blocking notes: style, optional refactors, nice-to-haves. Put those in the review body only; they must not change the event.
+
+            Finish by submitting exactly one formal GitHub pull request review (not a comment):
+            - Any blocking finding: `gh pr review ${{ github.event.pull_request.number }} --request-changes --body "..."`
+            - No blocking findings: `gh pr review ${{ github.event.pull_request.number }} --approve --body "..."`
+            Never use `gh pr comment` or `--comment`. The event must be APPROVE or REQUEST_CHANGES.
+            Do not put the review only in your assistant message — that stays in the hidden workflow log and is not a GitHub review. You must run `gh pr review` and get a 0 exit code before finishing.
+          claude_args: |
+            --permission-mode auto
+            --allowedTools "Read,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr review:*)"
+
+      - name: Confirm Claude reviewed this head
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          state=$(gh api "repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}/reviews" \
+            --jq 'map(select(.user.login=="github-actions[bot]" and .commit_id==env.HEAD_SHA and (.state=="APPROVED" or .state=="CHANGES_REQUESTED"))) | last | .state // empty')
+          if [ -z "$state" ]; then
+            echo "No github-actions[bot] APPROVED or CHANGES_REQUESTED review for $HEAD_SHA"
+            exit 1
+          fi
+          if [ "$state" != "APPROVED" ]; then
+            echo "Claude requested changes on $HEAD_SHA"
+            exit 1
+          fi
